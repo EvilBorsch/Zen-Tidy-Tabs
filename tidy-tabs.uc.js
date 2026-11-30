@@ -6,10 +6,11 @@
 
 (() => {
   const CONFIG = {
-    SIMILARITY_THRESHOLD: 0.6, // Creation bar for NEW groups (raised from 0.45 in v2: 0.45 collapsed same-domain tabs into mega-groups). Kept strict so distinct sub-topics stay split; recall for leftovers is handled by SINGLETON_ATTACH_THRESHOLD below instead of lowering this.
-    GROUP_SIMILARITY_THRESHOLD: 0.68, // Lowered from 0.72 (issue #9): 0.72 left logically-related tabs ungrouped (electrolux manuals vs appliances, gitlab/behance vs online-presence group). 0.68 restores recall while staying above the 0.65 level that caused mis-merges (emulator into AI-native, school into swimming).
-    SINGLETON_ATTACH_THRESHOLD: 0.52, // Second-pass recall bar (issue #9 "half-done" sorts): tabs left as singletons after strict clustering get attached to the nearest new-group centroid when similarity exceeds this. Lower than creation so stragglers join instead of being dropped, still high enough to avoid random merges.
-    EXISTING_GROUP_FALLBACK_MARGIN: 0.08, // Leftover singletons may join an existing group at GROUP_SIMILARITY_THRESHOLD - MARGIN (second chance), so related tabs aren't stranded.
+    // Пороги подобраны под многоязычную модель (EMBEDDING_MODEL_ID) на наборах русских,
+    // английских и смешанных вкладок, с готовыми группами и без: середина плато, на котором
+    // нужные вкладки собираются вместе, а вкладки на разные темы не склеиваются.
+    SIMILARITY_THRESHOLD: 0.46, // среднее попарное сходство, при котором кластеры сливаются
+    SINGLETON_ATTACH_THRESHOLD: 0.36, // сходство одиночки с центром группы для добора
     MIN_TABS_FOR_SORT: 6, // Default fallback for the amount of tabs for the button to show, not the amount of tabs you need in a group. Overridden by the "zen.tidy-tabs.min-tabs-for-sort" pref.
     DEBOUNCE_DELAY: 250,
     ANIMATION_DURATION: 800,
@@ -17,8 +18,6 @@
     INIT_CHECK_INTERVAL: 100,
     CONSOLIDATION_DISTANCE_THRESHOLD: 2,
     EMBEDDING_BATCH_SIZE: 5,
-    EXISTING_GROUP_BOOST: 0.08, // Raised from 0.05 (issue #9): restores pull toward existing groups so related tabs (same person/project) join their folder instead of being stranded. Still below the old 0.1 that over-merged.
-    SAME_HOST_BOOST: 0.07, // Extra boost when a tab shares its bare host with an existing group (issue #9 electrolux appliances vs manuals). Same-site tabs are near-always related; cross-domain mis-merges are unaffected.
     AUTO_ICON_DELAY_MS: 800, // Wait after sort finishes before assigning icons (lets UI settle)
     AUTO_ICON_SIMILARITY_THRESHOLD: 0.3, // Min embedding similarity to accept an icon match (exact group name)
     AUTO_ICON_BROAD_THRESHOLD: 0.25, // Lower bar for the broad name+titles vector (longer text dilutes similarity)
@@ -47,6 +46,11 @@
   } catch (e) {
     console.error("[TidyTabs] Could not enable browser.ml.enable:", e);
   }
+
+  // Mozilla/smart-tab-embedding обучена только на английском (Firefox и сам включает свои умные
+  // группы лишь при английском интерфейсе): русские заголовки она видит как набор букв, и сходство
+  // между ними случайное. Эта модель многоязычная и работает тем же локальным движком Firefox.
+  const EMBEDDING_MODEL_ID = "Xenova/paraphrase-multilingual-MiniLM-L12-v2";
 
   const MIN_TABS_PREF = "zen.tidy-tabs.min-tabs-for-sort";
   const AUTO_ICONS_PREF = "zen.tidy-tabs.auto-icons";
@@ -331,27 +335,12 @@
     }
   };
 
-  // Bare host of a tab URL (lowercased, no www.). Used only for the
-  // same-site affinity boost — never as a grouping rule by itself.
-  const getTabHost = (urlSpec) => {
-    try {
-      const raw = String(urlSpec || "").trim();
-      if (!raw) return "";
-      const u = new URL(raw);
-      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-      const host = String(u.hostname || "")
-        .toLowerCase()
-        .replace(/^www\./, "");
-      if (!host || host === "localhost" || host === "127.0.0.1") return "";
-      return host;
-    } catch (_e) {
-      return "";
-    }
-  };
+  // Параметры, в которых сайты передают поисковый запрос (Google q, Яндекс text, YouTube search_query…).
+  const SEARCH_QUERY_KEYS = new Set(["q", "query", "text", "search", "search_query", "k", "p", "wd", "keyword"]);
+  const isOpaqueUrlToken = (w) =>
+    (/\d/.test(w) && /\p{L}/u.test(w)) || /^[0-9a-f]{6,}$/i.test(w) || /^\d+$/.test(w) || w.length > 24;
 
-  // Convert a URL into embedding-friendly text. Generic tokenization only:
-  // host with dots -> spaces + path/query segments humanized. Same domains
-  // naturally share prefix tokens (higher cosine), divergent paths diverge.
+  // Текст адреса для эмбеддинга: хост, осмысленные слова пути и поисковый запрос.
   const urlToEmbeddingText = (urlSpec, fallbackTitle = "") => {
     try {
       const raw = String(urlSpec || "").trim();
@@ -374,29 +363,25 @@
         const fb = String(fallbackTitle || "").trim();
         return (fb || raw).slice(0, 256);
       }
-      // Single host token only (was host + hostSpaced — double domain weight
-      // drowned out title/path differences and caused same-site mega-groups).
-      // Path: "/en-US/docs/Web/Array/map" -> "en US docs Web Array map"
-      const pathSpaced = String(u.pathname || "/")
-        .replace(/[/_+\-]+/g, " ")
-        .replace(/\.[a-z0-9]{2,5}(?=\s|$)/gi, " ")
-        .trim()
-        .slice(0, 120);
-      // Query: keep values only, drop tracking keys generically (utm_*, *clid).
-      // No per-site lists — prefix rule only.
-      let querySpaced = "";
+      // Путь раскодирован (иначе статья Википедии превращается в «%D0%9A%D0%B0…»), из пути и
+      // запроса выброшено всё, что модели ничего не говорит: id видео, хеши, номера, служебные
+      // параметры Google. Из запроса остаётся только сам поисковый запрос.
+      let path = String(u.pathname || "/");
       try {
-        const vals = [];
-        u.searchParams.forEach((v, k) => {
-          const kl = String(k || "").toLowerCase();
-          if (!kl || kl.startsWith("utm_") || kl.endsWith("clid") || kl === "fbclid" || kl === "gclid") return;
-          const vv = String(v || "").replace(/[_+\-]+/g, " ").trim().slice(0, 60);
-          if (vv && !/^\d+$/.test(vv)) vals.push(vv);
-        });
-        querySpaced = vals.slice(0, 4).join(" ").slice(0, 120);
+        path = decodeURIComponent(path);
       } catch (_e) {}
-      const parts = [host, pathSpaced, querySpaced].filter(Boolean);
-      const text = parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 180);
+      const pathWords = path
+        .split(/[/_+\-.,]+/)
+        .filter((w) => w && !isOpaqueUrlToken(w) && !/^(html?|php|aspx?)$/i.test(w));
+      const queryWords = [];
+      u.searchParams.forEach((v, k) => {
+        if (SEARCH_QUERY_KEYS.has(k.toLowerCase()) && v.trim()) queryWords.push(v.trim());
+      });
+      const text = [host, ...pathWords, ...queryWords]
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 180);
       return text || String(fallbackTitle || host).slice(0, 256);
     } catch (_e) {
       return String(fallbackTitle || urlSpec || "").slice(0, 256);
@@ -438,7 +423,7 @@
     // paths: ~100 chars URL (domain + key path tokens) + full title.
     // Title carries sub-topic specificity — it must survive truncation.
     const urlCapped = urlPart.slice(0, 100).trim();
-    return `${urlCapped} ${t}`.replace(/\s+/g, " ").trim().slice(0, 256);
+    return `${t} ${urlCapped}`.replace(/\s+/g, " ").trim().slice(0, 256);
   };
 
   // Naming helper: strip " | Site", " - Site", " – Site" suffixes + trim.
@@ -563,53 +548,41 @@
     return dot / (Math.sqrt(normA) * Math.sqrt(normB));
   }
 
-  // Best-fit greedy clustering with input validation.
-  // Old version was first-fit: tab j joined the FIRST seed i with sim >
-  // threshold, so results depended on tab order ("randomic" groupings in
-  // issue #9, e.g. an autodesk tab dragging an unrelated vscode-theming tab
-  // into its group). This version compares each tab against every existing
-  // group CENTROID and joins the BEST one above threshold, creating a new
-  // group only when nothing fits. Centroids update as members join, so
-  // groups stay coherent instead of drifting behind a single seed tab.
-  function clusterEmbeddings(vectors, threshold = CONFIG.SIMILARITY_THRESHOLD) {
-    if (
-      !Array.isArray(vectors) ||
-      vectors.length === 0 ||
-      typeof threshold !== "number"
-    ) {
-      return [];
-    }
-
-    const groups = [];
-    const centroids = [];
-
-    for (let i = 0; i < vectors.length; i++) {
-      const vec = vectors[i];
-      if (!Array.isArray(vec) || vec.length === 0) continue;
-
-      let bestGroup = -1;
-      let bestSim = -Infinity;
-      for (let g = 0; g < groups.length; g++) {
-        const sim = cosineSimilarity(vec, centroids[g]);
-        if (sim > bestSim) {
-          bestSim = sim;
-          bestGroup = g;
+  // Кластеризация со средней связью, как у умных групп самого Firefox: на каждом шаге сливаются
+  // два кластера с наибольшим средним попарным сходством вкладок, пока оно выше порога. Прежний
+  // жадный проход по вкладкам зависел от их порядка: одна и та же вкладка уходила то в одну группу,
+  // то в другую, а через «мостик» склеивались чужие темы. Кластеры с меткой — уже существующие
+  // группы: друг с другом они не сливаются, новые вкладки присоединяются к ним по тому же правилу.
+  function clusterAverageLinkage(clusters, sim, threshold) {
+    const averageLink = (a, b) => {
+      let sum = 0;
+      for (const i of a.members) {
+        for (const j of b.members) sum += sim[i][j];
+      }
+      return sum / (a.members.length * b.members.length);
+    };
+    for (;;) {
+      let best = -Infinity;
+      let bestA = -1;
+      let bestB = -1;
+      for (let a = 0; a < clusters.length; a++) {
+        for (let b = a + 1; b < clusters.length; b++) {
+          if (clusters[a].label && clusters[b].label) continue;
+          const s = averageLink(clusters[a], clusters[b]);
+          if (s > best) {
+            best = s;
+            bestA = a;
+            bestB = b;
+          }
         }
       }
-
-      if (bestGroup >= 0 && bestSim > threshold) {
-        groups[bestGroup].push(i);
-        try {
-          centroids[bestGroup] = averageEmbedding(
-            groups[bestGroup].map((idx) => vectors[idx])
-          );
-        } catch (_e) {}
-      } else {
-        groups.push([i]);
-        centroids.push(vec);
-      }
+      if (bestA < 0 || best <= threshold) return clusters;
+      clusters[bestA] = {
+        label: clusters[bestA].label || clusters[bestB].label,
+        members: clusters[bestA].members.concat(clusters[bestB].members),
+      };
+      clusters.splice(bestB, 1);
     }
-    return groups;
   }
 
   // Batch DOM operations for better performance
@@ -739,7 +712,7 @@
         );
         return createEngine({
           taskName: "feature-extraction",
-          modelId: "Mozilla/smart-tab-embedding",
+          modelId: EMBEDDING_MODEL_ID,
           modelHub: "huggingface",
           engineId: "embedding-engine",
         });
@@ -1155,885 +1128,670 @@
 
     const currentWorkspaceId = window.gZenWorkspaces?.activeWorkspace;
     const result = [];
-    const ungroupedTabs = [];
-    // Reuse first-pass vectors for the clustering pass below — no re-inference.
-    const ungroupedEmbeddingsReuse = [];
 
-    // Get existing groups in current workspace
-    const existingWorkspaceGroups = new Map();
+    // Группы текущего пространства: их вкладки входят в кластеризацию готовыми кластерами с меткой.
+    const existingWorkspaceGroups = [];
     if (currentWorkspaceId) {
       const groupSelector = `tab-group:has(tab[zen-workspace-id="${currentWorkspaceId}"])`;
       document.querySelectorAll(groupSelector).forEach((groupEl) => {
         const label = groupEl.getAttribute("label");
-        if (label) {
-          // Get tabs in this group to calculate group embedding
-          const groupTabs = Array.from(groupEl.querySelectorAll('tab')).filter(tab => 
-            tab.getAttribute("zen-workspace-id") === currentWorkspaceId
-          );
-          if (groupTabs.length > 0) {
-            existingWorkspaceGroups.set(label, {
-              element: groupEl,
-              tabs: groupTabs,
-              tabUrlTexts: groupTabs.map((tab) =>
-                tabToEmbeddingText(getTabUrlSpec(tab), getTabTitle(tab))
-              ),
-              tabTitles: groupTabs.map((tab) => getTabTitle(tab)),
-              // Bare hosts for the same-site affinity boost (issue #9:
-              // electrolux manuals should rejoin the electrolux group even
-              // when title/path wording diverges).
-              tabHosts: groupTabs
-                .map((tab) => getTabHost(getTabUrlSpec(tab)))
-                .filter(Boolean),
-            });
-          }
+        const groupTabs = Array.from(groupEl.querySelectorAll("tab")).filter(
+          (tab) => tab.getAttribute("zen-workspace-id") === currentWorkspaceId
+        );
+        if (label && groupTabs.length > 0) {
+          existingWorkspaceGroups.push({ label, tabs: groupTabs });
         }
       });
     }
 
-    // URL + title inference with cache (single shared engine, no re-creation).
-    // Embedding input is tabToEmbeddingText() — domain affinity from URL,
-    // topic specificity from title. Same domain shares tokens (higher
-    // cosine), divergent titles/paths score distant. Titles also kept
-    // alongside for logs/naming.
-    const tabTitles = validTabs.map((tab) => getTabTitle(tab));
-    const tabUrlTexts = validTabs.map((tab, i) =>
-      tabToEmbeddingText(getTabUrlSpec(tab), tabTitles[i] || "")
-    );
-    const embeddings = await getEmbeddingsForTitles(tabUrlTexts);
+    const embeddingText = (tab) => tabToEmbeddingText(getTabUrlSpec(tab), getTabTitle(tab));
 
-    // Calculate embeddings for existing workspace groups (cache-hit when
-    // URLs overlap with open tabs).
-    const existingGroupEmbeddings = new Map();
-    for (const [groupName, groupInfo] of existingWorkspaceGroups) {
-      try {
-        const groupTabEmbeddings = await getEmbeddingsForTitles(
-          groupInfo.tabUrlTexts || groupInfo.tabTitles
-        );
-        const validGroupEmbeddings = groupTabEmbeddings.filter(emb => 
-          Array.isArray(emb) && emb.length > 0
-        );
-        if (validGroupEmbeddings.length > 0) {
-          const avgEmbedding = averageEmbedding(validGroupEmbeddings);
-          existingGroupEmbeddings.set(groupName, avgEmbedding);
-        }
-      } catch (e) {
-        console.error(`[TabSort] Error calculating embedding for existing group "${groupName}":`, e);
+    // Один список векторов на всё: сначала вкладки существующих групп, потом сортируемые.
+    const vectors = [];
+    const clusters = [];
+    for (const group of existingWorkspaceGroups) {
+      const members = [];
+      for (const vec of await getEmbeddingsForTitles(group.tabs.map(embeddingText))) {
+        if (!vec) continue;
+        members.push(vectors.length);
+        vectors.push(vec);
       }
+      if (members.length > 0) clusters.push({ label: group.label, members });
+    }
+    const embeddings = await getEmbeddingsForTitles(validTabs.map(embeddingText));
+    const tabByVector = new Map();
+    validTabs.forEach((tab, i) => {
+      if (!embeddings[i]) return;
+      tabByVector.set(vectors.length, tab);
+      clusters.push({ label: null, members: [vectors.length] });
+      vectors.push(embeddings[i]);
+    });
+
+    const sim = vectors.map((x) => vectors.map((y) => cosineSimilarity(x, y)));
+    const isGroup = (c) => c.label || c.members.length > 1;
+    let groups = clusterAverageLinkage(
+      [...clusters],
+      sim,
+      CONFIG.SIMILARITY_THRESHOLD
+    ).filter(isGroup);
+    // Если строгий порог не собрал ни одной группы, а готовых групп нет, — одна попытка на пороге
+    // добора: связанные вкладки с попарным сходством чуть ниже порога не должны остаться россыпью.
+    if (groups.length === 0) {
+      groups = clusterAverageLinkage(
+        [...clusters],
+        sim,
+        CONFIG.SINGLETON_ATTACH_THRESHOLD
+      ).filter(isGroup);
     }
 
-    // Enhanced matching: try to match tabs to existing groups
-    for (let i = 0; i < validTabs.length; i++) {
-      const tab = validTabs[i];
-      const tabEmbedding = embeddings[i];
-      const tabTitle = tabTitles[i];
-
-      if (!tabEmbedding) {
-        ungroupedTabs.push(tab);
-        ungroupedEmbeddingsReuse.push(null);
-        continue;
-      }
-
-      let bestMatch = null;
-      let bestSimilarity = 0;
-
-      // Check against current workspace groups
-      for (const [groupName, groupInfo] of existingWorkspaceGroups) {
-        const groupEmbedding = existingGroupEmbeddings.get(groupName);
-        if (!groupEmbedding) continue;
-
-        let similarity = cosineSimilarity(tabEmbedding, groupEmbedding);
-        similarity += CONFIG.EXISTING_GROUP_BOOST; // Always boost existing groups
-        // Same-site affinity (issue #9): a tab sharing its bare host with
-        // any tab already in the group is near-always related (electrolux
-        // manuals vs appliances). Cross-domain pairs are unaffected, so the
-        // mis-merges that motivated the v2 tightening can't come back.
-        try {
-          const tabHost = getTabHost(getTabUrlSpec(tab));
-          if (
-            tabHost &&
-            Array.isArray(groupInfo.tabHosts) &&
-            groupInfo.tabHosts.includes(tabHost)
-          ) {
-            similarity += CONFIG.SAME_HOST_BOOST;
+    // Добор одиночек: первой присоединяется вкладка, ближе всех к центру какой-нибудь группы,
+    // затем центры пересчитываются, — так результат не зависит от порядка вкладок.
+    const grouped = new Set(groups.flatMap((g) => g.members));
+    const singles = [...tabByVector.keys()].filter((v) => !grouped.has(v));
+    while (singles.length > 0 && groups.length > 0) {
+      let best = -Infinity;
+      let bestSingle = -1;
+      let bestGroup = null;
+      for (const group of groups) {
+        const centroid = averageEmbedding(group.members.map((v) => vectors[v]));
+        singles.forEach((v, k) => {
+          const s = cosineSimilarity(vectors[v], centroid);
+          if (s > best) {
+            best = s;
+            bestSingle = k;
+            bestGroup = group;
           }
-        } catch (_e) {}
-
-        if (similarity > CONFIG.GROUP_SIMILARITY_THRESHOLD && similarity > bestSimilarity) {
-          bestMatch = { 
-            groupData: { groupName }, 
-            similarity,
-            isExistingGroup: true
-          };
-          bestSimilarity = similarity;
-        }
+        });
       }
+      if (best <= CONFIG.SINGLETON_ATTACH_THRESHOLD) break;
+      bestGroup.members.push(singles[bestSingle]);
+      singles.splice(bestSingle, 1);
+    }
 
-      // Pure embedding match only — removed legacy Levenshtein title
-      // fallback so all grouping stays in the embedding model (no hardcoded
-      // string rules). URL texts already encode domain similarity.
-
-      if (bestMatch) {
-        // Add tab to existing group
-        result.push({ tab, topic: bestMatch.groupData.groupName });
-        console.log(`[TabSort] Matched "${tabTitle}" [${tabUrlTexts[i]}] to existing group "${bestMatch.groupData.groupName}" (similarity: ${bestMatch.similarity.toFixed(3)}, url-embedding)`);
+    const newGroups = [];
+    for (const group of groups) {
+      const groupTabs = group.members.filter((v) => tabByVector.has(v)).map((v) => tabByVector.get(v));
+      if (group.label) {
+        groupTabs.forEach((tab) => result.push({ tab, topic: group.label }));
       } else {
-        ungroupedTabs.push(tab);
-        ungroupedEmbeddingsReuse.push(tabEmbedding);
+        newGroups.push({ tabs: groupTabs, vectors: group.members.map((v) => vectors[v]) });
       }
     }
+    console.log(
+      `[TabSort] ${result.length} tab(s) joined existing groups, ${newGroups.length} new group(s), ${singles.length} tab(s) left ungrouped`
+    );
 
-    console.log(`[TabSort] Matched ${result.length} tabs to existing groups, ${ungroupedTabs.length} tabs remain ungrouped`);
+    if (newGroups.length > 0) {
+      // Extract keywords function
+      function extractKeywords(titles) {
+        const allWords = titles
+          .join(" ")
+          .toLowerCase()
+          .replace(/[^\w\s]/g, " ")
+          .split(/\s+/)
+          .filter((word) => word.length > 2);
 
-    // Second pass: cluster remaining ungrouped tabs (only if we have enough)
-    // Reuses first-pass vectors — no second inference run.
-    if (ungroupedTabs.length > 1) {
-      const ungroupedEmbeddings = ungroupedEmbeddingsReuse;
+        const wordCount = {};
+        allWords.forEach((word) => {
+          wordCount[word] = (wordCount[word] || 0) + 1;
+        });
 
-      // Filter out empty embeddings
-      const validEmbeddings = ungroupedEmbeddings.filter(
-        (emb) => Array.isArray(emb) && emb.length > 0
-      );
-      const validIndices = ungroupedEmbeddings
-        .map((emb, idx) => (Array.isArray(emb) && emb.length > 0 ? idx : -1))
-        .filter((idx) => idx !== -1);
+        const stopWords = new Set([
+          "the",
+          "and",
+          "for",
+          "are",
+          "but",
+          "not",
+          "you",
+          "all",
+          "can",
+          "had",
+          "her",
+          "was",
+          "one",
+          "our",
+          "out",
+          "day",
+          "get",
+          "has",
+          "him",
+          "his",
+          "how",
+          "man",
+          "new",
+          "now",
+          "old",
+          "see",
+          "two",
+          "way",
+          "who",
+          "boy",
+          "did",
+          "its",
+          "let",
+          "put",
+          "say",
+          "she",
+          "too",
+          "use",
+        ]);
 
-      if (validEmbeddings.length > 1) {
-        // Cluster the ungrouped tabs
-        const allGroups = clusterEmbeddings(
-          validEmbeddings,
-          CONFIG.SIMILARITY_THRESHOLD
+        const keywords = Object.entries(wordCount)
+          .filter(([word]) => !stopWords.has(word))
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([word]) => word);
+
+        return keywords;
+      }
+
+      // Group naming (model-driven, no hardcoded topic lists).
+      // Improvements over the old title-only path:
+      // - inputs are cleaned (site suffixes stripped, deduped, generic
+      //   titles dropped) so "GitHub | GitHub | GitHub" doesn't force a
+      //   generic output;
+      // - if cleaned titles collapse to ~1 unique value, humanized URL
+      //   path tokens are appended so distinct topics on the same domain
+      //   still get distinct names (still via the topic model);
+      // - fallback is embedding-central (closest to centroid), not
+      //   titles[0], so no positional bias.
+      // Split repo/URL-style casings so names read naturally:
+      // "SavageWindRecomp" -> "Savage Wind Recomp",
+      // "BOTWRecompAndroid" -> "BOTW Recomp Android",
+      // "terax-ai" -> "terax ai". Generic rules, no word lists.
+      const humanizeSpacing = (s) => {
+        let out = String(s || "");
+        out = out
+          .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+          .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+          .replace(/[-_]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        return out;
+      };
+
+      // Function words stay title-cased; other 2-letter words are
+      // assumed acronyms ("ai" -> "AI"). Generic English list, not topics.
+      const FUNCTION_WORDS_2 = new Set([
+        "of", "to", "in", "on", "at", "or", "as", "by", "an", "up",
+        "it", "is", "us", "we", "be", "do", "go", "no", "so", "my",
+        "me", "if", "he", "ex", "re", "ox",
+      ]);
+      // Preserve acronyms/caps the blanket toTitleCase destroyed
+      // ("AI" -> "Ai", "PS4" at risk). Generic, no word lists.
+      const smartCasing = (raw) => {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        if (s.length <= 4 && s.toUpperCase() === s && /[A-Z]/.test(s))
+          return s.toUpperCase();
+        return s
+          .split(/\s+/)
+          .map((w) => {
+            if (!w) return w;
+            const alnum = w.replace(/[^A-Za-z0-9]/g, "");
+            if (/[0-9]/.test(w) && /[A-Za-z]/.test(w) && alnum.length <= 5)
+              return w.toUpperCase(); // ps4 -> PS4, 7mb -> 7MB
+            if (/[0-9]/.test(w) && /[A-Z]/.test(w)) return w; // TOTK-PS4
+            if (/[A-Z]{2,}/.test(w)) return w; // BOTW, TOTK
+            const core = alnum;
+            if (
+              core.length <= 3 &&
+              core.toUpperCase() === core &&
+              /[A-Z]/.test(core)
+            )
+              return w.toUpperCase();
+            if (core.length === 2 && !FUNCTION_WORDS_2.has(core.toLowerCase()))
+              return w.toUpperCase(); // ai -> AI (but "of" stays "Of")
+            return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+          })
+          .join(" ");
+      };
+
+      // Fit a name to the label budget without mid-word cuts
+      // ("Underwater Dolphin Kicking" was sliced to "...Kicki").
+      const fitGroupName = (s, max = 28) => {
+        let t = String(s || "").trim();
+        if (t.length <= max) return t;
+        const cut = t.slice(0, max);
+        const lastSpace = cut.lastIndexOf(" ");
+        if (lastSpace >= 10) return cut.slice(0, lastSpace).trim();
+        return cut.trim();
+      };
+
+      // Strip only spaced suffix separators (" | ", " – ", " — ").
+      // Never bare "-" (it broke "AI-native" -> "AI", "Terminal-first" -> "Terminal").
+      // For "owner/repo: desc" shapes, prefer the repo segment (generic, no site lists).
+      // Repo-style casings are humanized: "SavageWindRecomp" -> "Savage Wind Recomp".
+      const baseNameForFallback = (s) => {
+        let base = String(s || "").trim();
+        base = base.split(/\s[|–—]\s|\s\|\s/)[0].trim();
+        if (base.includes("/")) {
+          const after = base.split("/").pop().trim();
+          if (after) base = after.split(":")[0].trim() || base;
+        }
+        return fitGroupName(
+          smartCasing(
+            humanizeSpacing(
+              base
+                .replace(/^['"`]+|['"`]+$/g, "")
+                .replace(/[.?!,:;]+$/, "")
+                .trim()
+            )
+          )
         );
-        let groups = allGroups.filter(
-          (group) => Array.isArray(group) && group.length > 1
+      };
+
+      // Служебные слова, которые не годятся в имя группы; слова короче трёх букв отсеиваются и так.
+      const NAME_STOP_WORDS = new Set([
+        "the", "and", "for", "with", "from", "into", "your", "you", "are", "how", "what", "this", "that",
+        "для", "что", "как", "это", "или", "при", "про", "без", "все", "его", "они", "она", "так", "уже",
+        "где", "над", "под",
+      ]);
+      const titleWords = (title) =>
+        Array.from(String(title || "").matchAll(/[\p{L}\p{N}]+/gu), (m) => m[0]).filter(
+          (w) => w.length >= 3 && !/^\p{N}+$/u.test(w) && !NAME_STOP_WORDS.has(w.toLowerCase())
         );
+      const capitalizeWord = (w) =>
+        w === w.toLowerCase() ? w.charAt(0).toUpperCase() + w.slice(1) : w;
 
-        // Split mega-groups: one central tab (e.g. generic "swimming"
-        // video) can drag 12 loosely-related tabs into a single cluster at
-        // 0.6. Re-cluster members of large groups at a stricter threshold
-        // so sub-topics (technique vs news vs clubs) separate. Generic,
-        // size-triggered — no topic lists.
+      // Слова, которые есть почти во всех заголовках группы (во всех, кроме каждого четвёртого):
+      // имя сайта («YouTube», «Яндекс») или общий предмет («Ася Казанцева»). Порядок и написание —
+      // по первому появлению, не больше трёх слов.
+      const sharedTitleWordsName = (titles) => {
+        const perTitle = titles
+          .filter((t) => !GENERIC_TITLES.has(String(t || "").trim().toLowerCase()))
+          .map(titleWords)
+          .filter((words) => words.length > 0);
+        if (perTitle.length < 2) return "";
+        const needed = perTitle.length - Math.floor(perTitle.length / 4);
+        const counts = new Map();
+        for (const words of perTitle) {
+          for (const w of new Set(words.map((x) => x.toLowerCase()))) {
+            counts.set(w, (counts.get(w) || 0) + 1);
+          }
+        }
+        const picked = [];
+        for (const w of perTitle.flat()) {
+          const key = w.toLowerCase();
+          if (counts.get(key) >= needed && !picked.some((p) => p.toLowerCase() === key)) {
+            picked.push(w);
+          }
+        }
+        return fitGroupName(picked.slice(0, 3).map(capitalizeWord).join(" "));
+      };
+
+      // Слово из заголовков, ближе всех по смыслу к центру группы.
+      const closestTitleWordName = async (titles, centroid) => {
+        if (!centroid) return "";
+        const candidates = Array.from(
+          new Map(
+            titles
+              .flatMap(titleWords)
+              .filter((w) => w.length >= 4)
+              .map((w) => [w.toLowerCase(), w])
+          ).values()
+        ).slice(0, 40);
+        if (candidates.length === 0) return "";
+        const vecs = await getEmbeddingsForTitles(candidates);
+        let best = "";
+        let bestSim = -Infinity;
+        candidates.forEach((w, i) => {
+          if (!vecs[i]) return;
+          const sim = cosineSimilarity(vecs[i], centroid);
+          if (sim > bestSim) {
+            bestSim = sim;
+            best = w;
+          }
+        });
+        return best ? capitalizeWord(best) : "";
+      };
+
+      async function nameGroupWithSmartTabTopic(
+        titles,
+        urlTexts = [],
+        groupVectors = [],
+        _retried = 0
+      ) {
+        const cleaned = (titles || [])
+          .map((t) => cleanTitleForNaming(t))
+          .map((s) => s.trim())
+          .filter(
+            (s) =>
+              s &&
+              s.toLowerCase() !== "untitled page" &&
+              s.toLowerCase() !== "new tab" &&
+              s.toLowerCase() !== "loading..."
+          );
+        const uniqueTitles = Array.from(new Set(cleaned));
+        // Diverse input sampling: first-6 hid breadth in 5+ tab groups
+        // (model saw 3 Zelda titles, still said "Game"). Rank tabs by
+        // centrality, feed top-3 central + 2 outliers + middle.
+        let modelTitles = uniqueTitles.slice(0, 6);
+        let groupCentroid = null;
         try {
-          const MEGA_SIZE = 6;
-          const STRICT = CONFIG.SIMILARITY_THRESHOLD + 0.08;
-          const split = [];
-          for (const g of groups) {
-            if (!Array.isArray(g) || g.length <= MEGA_SIZE) {
-              split.push(g);
-              continue;
-            }
-            try {
-              const memberVecs = g.map((idx) => validEmbeddings[idx]);
-              const sub = clusterEmbeddings(memberVecs, STRICT);
-              const mapped = sub
-                .map((sg) => sg.map((k) => g[k]))
-                .filter((sg) => Array.isArray(sg) && sg.length > 1);
-              if (mapped.length > 1) {
-                console.log(
-                  `[TabSort] Split mega-group of ${g.length} into ${mapped.map((s) => s.length).join("+")} (strict ${STRICT.toFixed(2)})`
-                );
-                split.push(...mapped);
-              } else {
-                split.push(g);
-              }
-            } catch (_e) {
-              split.push(g);
-            }
-          }
-          groups = split;
-        } catch (_e) {}
-
-        // Fallback when strict clustering finds NOTHING (issue #9: workspace
-        // with related tabs but all pairwise sims just under 0.6 → zero
-        // groups → "Nothing to tidy" despite obvious topics). Re-cluster once
-        // at the recall bar instead of giving up; still requires pairs, so
-        // truly unrelated tabs stay ungrouped.
-        try {
-          if (groups.length === 0 && validEmbeddings.length > 1) {
-            const retry = clusterEmbeddings(
-              validEmbeddings,
-              CONFIG.SINGLETON_ATTACH_THRESHOLD
-            ).filter((g) => Array.isArray(g) && g.length > 1);
-            if (retry.length > 0) {
-              console.log(
-                `[TabSort] Strict clustering found no groups, retry at recall bar ${CONFIG.SINGLETON_ATTACH_THRESHOLD.toFixed(2)} gave ${retry.length} group(s)`
-              );
-              groups = retry;
-            }
-          }
-        } catch (_e) {}
-
-        // Recall pass (issue #9 "half-done" sorts): strict clustering leaves
-        // related tabs stranded as singletons (they are dropped by the
-        // length>1 filter below, so a 20-tab workspace ends with one 2-tab
-        // group and 18 untouched tabs). Attach each leftover singleton to
-        // its NEAREST new-group centroid when close enough, instead of
-        // discarding it. Then give still-orphaned singletons a second chance
-        // against EXISTING groups at a slightly relaxed bar.
-        try {
-          const groupedSet = new Set();
-          for (const g of groups) {
-            if (Array.isArray(g)) for (const idx of g) groupedSet.add(idx);
-          }
-          const singletonIdx = [];
-          for (let vi = 0; vi < validEmbeddings.length; vi++) {
-            if (!groupedSet.has(vi)) singletonIdx.push(vi);
-          }
-          if (singletonIdx.length > 0 && groups.length > 0) {
-            const centroids = groups.map((g) => {
-              try {
-                return averageEmbedding(g.map((idx) => validEmbeddings[idx]));
-              } catch (_e) {
-                return null;
-              }
-            });
-            let attached = 0;
-            const stillOrphan = [];
-            for (const si of singletonIdx) {
-              const vec = validEmbeddings[si];
-              let bestG = -1;
-              let bestSim = -Infinity;
-              for (let gi = 0; gi < groups.length; gi++) {
-                const c = centroids[gi];
-                if (!Array.isArray(c) || c.length === 0) continue;
-                const s = cosineSimilarity(vec, c);
-                if (s > bestSim) {
-                  bestSim = s;
-                  bestG = gi;
-                }
-              }
-              if (bestG >= 0 && bestSim > CONFIG.SINGLETON_ATTACH_THRESHOLD) {
-                groups[bestG].push(si);
-                try {
-                  centroids[bestG] = averageEmbedding(
-                    groups[bestG].map((idx) => validEmbeddings[idx])
-                  );
-                } catch (_e) {}
-                attached++;
-              } else {
-                stillOrphan.push(si);
-              }
-            }
-            if (attached > 0) {
-              console.log(
-                `[TabSort] Recall pass attached ${attached} singleton(s) to nearest new group(s) (bar ${CONFIG.SINGLETON_ATTACH_THRESHOLD.toFixed(2)})`
-              );
-            }
-            // Second chance vs existing groups at a relaxed bar, so tabs
-            // related to a folder aren't stranded when just under the full
-            // threshold (issue #9 gitlab/behance vs online-presence group).
-            if (stillOrphan.length > 0 && existingWorkspaceGroups.size > 0) {
-              const relaxed =
-                CONFIG.GROUP_SIMILARITY_THRESHOLD -
-                CONFIG.EXISTING_GROUP_FALLBACK_MARGIN;
-              let reclaimed = 0;
-              const remaining = [];
-              for (const si of stillOrphan) {
-                const vec = validEmbeddings[si];
-                const tab = ungroupedTabs[validIndices[si]];
-                let bestName = null;
-                let bestSim = -Infinity;
-                try {
-                  const tabHost = getTabHost(getTabUrlSpec(tab));
-                  for (const [gName] of existingWorkspaceGroups) {
-                    const ge = existingGroupEmbeddings.get(gName);
-                    if (!ge) continue;
-                    let s = cosineSimilarity(vec, ge);
-                    s += CONFIG.EXISTING_GROUP_BOOST;
-                    try {
-                      const gh =
-                        existingWorkspaceGroups.get(gName)?.tabHosts || [];
-                      if (tabHost && gh.includes(tabHost)) {
-                        s += CONFIG.SAME_HOST_BOOST;
-                      }
-                    } catch (_e) {}
-                    if (s > bestSim) {
-                      bestSim = s;
-                      bestName = gName;
-                    }
-                  }
-                } catch (_e) {}
-                if (bestName && bestSim > relaxed) {
-                  result.push({ tab, topic: bestName });
-                  reclaimed++;
-                } else {
-                  remaining.push(si);
-                }
-              }
-              if (reclaimed > 0) {
-                console.log(
-                  `[TabSort] Reclaimed ${reclaimed} singleton(s) into existing groups at relaxed bar ${relaxed.toFixed(2)}`
-                );
-              }
-              // Prune reclaimed singletons so they aren't reconsidered below.
-              // (groups[] only holds multi-tab indices; reclaimed tabs were
-              // pushed straight to result, so nothing to remove there.)
-              singletonIdx.length = 0;
-              singletonIdx.push(...remaining);
-            }
-            // Log what is still left behind so "half-done" sorts are visible
-            // in the console instead of silent. singletonIdx now holds only
-            // still-orphaned valid indices (reclaimed ones were replaced by
-            // `remaining`), so its length IS the valid remainder. Null-vector
-            // tabs (engine miss) are extra on top of this.
-            try {
-              if (singletonIdx.length > 0) {
-                console.log(
-                  `[TabSort] ${singletonIdx.length} tab(s) remain ungrouped after recall (no group above bars)`
-                );
-              }
-            } catch (_e) {}
-          }
-        } catch (_e) {}
-
-        if (groups.length > 0) {
-          // Extract keywords function
-          function extractKeywords(titles) {
-            const allWords = titles
-              .join(" ")
-              .toLowerCase()
-              .replace(/[^\w\s]/g, " ")
-              .split(/\s+/)
-              .filter((word) => word.length > 2);
-
-            const wordCount = {};
-            allWords.forEach((word) => {
-              wordCount[word] = (wordCount[word] || 0) + 1;
-            });
-
-            const stopWords = new Set([
-              "the",
-              "and",
-              "for",
-              "are",
-              "but",
-              "not",
-              "you",
-              "all",
-              "can",
-              "had",
-              "her",
-              "was",
-              "one",
-              "our",
-              "out",
-              "day",
-              "get",
-              "has",
-              "him",
-              "his",
-              "how",
-              "man",
-              "new",
-              "now",
-              "old",
-              "see",
-              "two",
-              "way",
-              "who",
-              "boy",
-              "did",
-              "its",
-              "let",
-              "put",
-              "say",
-              "she",
-              "too",
-              "use",
-            ]);
-
-            const keywords = Object.entries(wordCount)
-              .filter(([word]) => !stopWords.has(word))
-              .sort((a, b) => b[1] - a[1])
-              .slice(0, 5)
-              .map(([word]) => word);
-
-            return keywords;
-          }
-
-          // Group naming (model-driven, no hardcoded topic lists).
-          // Improvements over the old title-only path:
-          // - inputs are cleaned (site suffixes stripped, deduped, generic
-          //   titles dropped) so "GitHub | GitHub | GitHub" doesn't force a
-          //   generic output;
-          // - if cleaned titles collapse to ~1 unique value, humanized URL
-          //   path tokens are appended so distinct topics on the same domain
-          //   still get distinct names (still via the topic model);
-          // - fallback is embedding-central (closest to centroid), not
-          //   titles[0], so no positional bias.
-          // Split repo/URL-style casings so names read naturally:
-          // "SavageWindRecomp" -> "Savage Wind Recomp",
-          // "BOTWRecompAndroid" -> "BOTW Recomp Android",
-          // "terax-ai" -> "terax ai". Generic rules, no word lists.
-          const humanizeSpacing = (s) => {
-            let out = String(s || "");
-            out = out
-              .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-              .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-              .replace(/[-_]+/g, " ")
-              .replace(/\s+/g, " ")
-              .trim();
-            return out;
-          };
-
-          // Function words stay title-cased; other 2-letter words are
-          // assumed acronyms ("ai" -> "AI"). Generic English list, not topics.
-          const FUNCTION_WORDS_2 = new Set([
-            "of", "to", "in", "on", "at", "or", "as", "by", "an", "up",
-            "it", "is", "us", "we", "be", "do", "go", "no", "so", "my",
-            "me", "if", "he", "ex", "re", "ox",
-          ]);
-          // Preserve acronyms/caps the blanket toTitleCase destroyed
-          // ("AI" -> "Ai", "PS4" at risk). Generic, no word lists.
-          const smartCasing = (raw) => {
-            const s = String(raw || "").trim();
-            if (!s) return "";
-            if (s.length <= 4 && s.toUpperCase() === s && /[A-Z]/.test(s))
-              return s.toUpperCase();
-            return s
-              .split(/\s+/)
-              .map((w) => {
-                if (!w) return w;
-                const alnum = w.replace(/[^A-Za-z0-9]/g, "");
-                if (/[0-9]/.test(w) && /[A-Za-z]/.test(w) && alnum.length <= 5)
-                  return w.toUpperCase(); // ps4 -> PS4, 7mb -> 7MB
-                if (/[0-9]/.test(w) && /[A-Z]/.test(w)) return w; // TOTK-PS4
-                if (/[A-Z]{2,}/.test(w)) return w; // BOTW, TOTK
-                const core = alnum;
-                if (
-                  core.length <= 3 &&
-                  core.toUpperCase() === core &&
-                  /[A-Z]/.test(core)
-                )
-                  return w.toUpperCase();
-                if (core.length === 2 && !FUNCTION_WORDS_2.has(core.toLowerCase()))
-                  return w.toUpperCase(); // ai -> AI (but "of" stays "Of")
-                return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
-              })
-              .join(" ");
-          };
-
-          // Fit a name to the label budget without mid-word cuts
-          // ("Underwater Dolphin Kicking" was sliced to "...Kicki").
-          const fitGroupName = (s, max = 28) => {
-            let t = String(s || "").trim();
-            if (t.length <= max) return t;
-            const cut = t.slice(0, max);
-            const lastSpace = cut.lastIndexOf(" ");
-            if (lastSpace >= 10) return cut.slice(0, lastSpace).trim();
-            return cut.trim();
-          };
-
-          // Strip only spaced suffix separators (" | ", " – ", " — ").
-          // Never bare "-" (it broke "AI-native" -> "AI", "Terminal-first" -> "Terminal").
-          // For "owner/repo: desc" shapes, prefer the repo segment (generic, no site lists).
-          // Repo-style casings are humanized: "SavageWindRecomp" -> "Savage Wind Recomp".
-          const baseNameForFallback = (s) => {
-            let base = String(s || "").trim();
-            base = base.split(/\s[|–—]\s|\s\|\s/)[0].trim();
-            if (base.includes("/")) {
-              const after = base.split("/").pop().trim();
-              if (after) base = after.split(":")[0].trim() || base;
-            }
-            return fitGroupName(
-              smartCasing(
-                humanizeSpacing(
-                  base
-                    .replace(/^['"`]+|['"`]+$/g, "")
-                    .replace(/[.?!,:;]+$/, "")
-                    .trim()
-                )
-              )
-            );
-          };
-
-          async function nameGroupWithSmartTabTopic(
-            titles,
-            urlTexts = [],
-            groupVectors = [],
-            _retried = 0
+          const validVecs = (groupVectors || []).filter(
+            (v) => Array.isArray(v) && v.length > 0
+          );
+          if (
+            validVecs.length > 0 &&
+            Array.isArray(titles) &&
+            titles.length === groupVectors.length &&
+            cleaned.length > 6
           ) {
-            const cleaned = (titles || [])
-              .map((t) => cleanTitleForNaming(t))
-              .map((s) => s.trim())
-              .filter(
-                (s) =>
-                  s &&
-                  s.toLowerCase() !== "untitled page" &&
-                  s.toLowerCase() !== "new tab" &&
-                  s.toLowerCase() !== "loading..."
-              );
-            const uniqueTitles = Array.from(new Set(cleaned));
-            // Diverse input sampling: first-6 hid breadth in 5+ tab groups
-            // (model saw 3 Zelda titles, still said "Game"). Rank tabs by
-            // centrality, feed top-3 central + 2 outliers + middle.
-            let modelTitles = uniqueTitles.slice(0, 6);
-            let groupCentroid = null;
-            try {
-              const validVecs = (groupVectors || []).filter(
-                (v) => Array.isArray(v) && v.length > 0
-              );
-              if (
-                validVecs.length > 0 &&
-                Array.isArray(titles) &&
-                titles.length === groupVectors.length &&
-                cleaned.length > 6
-              ) {
-                groupCentroid = averageEmbedding(validVecs);
-                const perTab = cleaned
-                  .map((c, i) => {
-                    const v = groupVectors[i];
-                    if (!Array.isArray(v) || v.length === 0 || !c) return null;
-                    return { c, s: cosineSimilarity(v, groupCentroid), i };
-                  })
-                  .filter(Boolean);
-                perTab.sort((a, b) => b.s - a.s);
-                const picks = [];
-                const pushU = (o) => {
-                  if (o && !picks.includes(o.c)) picks.push(o.c);
-                };
-                perTab.slice(0, 3).forEach(pushU);
-                perTab.slice(-2).forEach(pushU);
-                if (perTab.length > 5)
-                  pushU(perTab[Math.floor(perTab.length / 2)]);
-                for (const o of perTab) {
-                  if (picks.length >= 6) break;
-                  pushU(o);
-                }
-                if (picks.length > 0) modelTitles = picks.slice(0, 6);
-              } else if (validVecs.length > 0) {
-                groupCentroid = averageEmbedding(validVecs);
-              }
-            } catch (_e) {}
-
-            // URL context only when titles are indistinct — gives the small
-            // topic model something to differentiate same-domain groups.
-            let urlHint = [];
-            try {
-              const uniqUrls = Array.from(new Set((urlTexts || []).filter(Boolean)));
-              // Take path-ish tail tokens (after the shared domain prefix).
-              urlHint = uniqUrls
-                .map((u) => {
-                  const toks = String(u).split(" ").slice(2, 6).join(" ").trim();
-                  return toks;
-                })
-                .filter((s) => s && s.length >= 3)
-                .slice(0, 6);
-            } catch (_e) {}
-            const needHint = modelTitles.length <= 1 && urlHint.length > 0;
-            const inputLines = needHint
-              ? modelTitles.concat(urlHint).slice(0, 8)
-              : modelTitles.slice(0, 6);
-            const input = inputLines.join("\n").slice(0, 1000);
-
-            const centroidFallback = () => {
-              try {
-                if (
-                  Array.isArray(groupVectors) &&
-                  groupVectors.length > 0 &&
-                  Array.isArray(titles) &&
-                  titles.length === groupVectors.length
-                ) {
-                  const centroid = groupCentroid || averageEmbedding(groupVectors.filter((v) => Array.isArray(v) && v.length > 0));
-                  let bestIdx = 0;
-                  let bestScore = -Infinity;
-                  for (let k = 0; k < groupVectors.length; k++) {
-                    const v = groupVectors[k];
-                    if (!Array.isArray(v) || v.length === 0) continue;
-                    const s = cosineSimilarity(v, centroid);
-                    if (s > bestScore) {
-                      bestScore = s;
-                      bestIdx = k;
-                    }
-                  }
-                  const pick = cleanTitleForNaming(titles[bestIdx] || "") || "";
-                  const fb = baseNameForFallback(pick);
-                  if (fb && fb.length >= 3) return fb;
-                }
-              } catch (_e) {}
-              // Last resort: first usable cleaned title, else "Group".
-              const fb = baseNameForFallback(modelTitles[0] || uniqueTitles[0] || cleaned[0] || "");
-              return fb || "Group";
+            groupCentroid = averageEmbedding(validVecs);
+            const perTab = cleaned
+              .map((c, i) => {
+                const v = groupVectors[i];
+                if (!Array.isArray(v) || v.length === 0 || !c) return null;
+                return { c, s: cosineSimilarity(v, groupCentroid), i };
+              })
+              .filter(Boolean);
+            perTab.sort((a, b) => b.s - a.s);
+            const picks = [];
+            const pushU = (o) => {
+              if (o && !picks.includes(o.c)) picks.push(o.c);
             };
+            perTab.slice(0, 3).forEach(pushU);
+            perTab.slice(-2).forEach(pushU);
+            if (perTab.length > 5)
+              pushU(perTab[Math.floor(perTab.length / 2)]);
+            for (const o of perTab) {
+              if (picks.length >= 6) break;
+              pushU(o);
+            }
+            if (picks.length > 0) modelTitles = picks.slice(0, 6);
+          } else if (validVecs.length > 0) {
+            groupCentroid = averageEmbedding(validVecs);
+          }
+        } catch (_e) {}
 
-            // If we have no signal at all, skip inference.
-            if (inputLines.length === 0) return centroidFallback();
+        // URL context only when titles are indistinct — gives the small
+        // topic model something to differentiate same-domain groups.
+        let urlHint = [];
+        try {
+          const uniqUrls = Array.from(new Set((urlTexts || []).filter(Boolean)));
+          // Take path-ish tail tokens (after the shared domain prefix).
+          urlHint = uniqUrls
+            .map((u) => {
+              const toks = String(u).split(" ").slice(2, 6).join(" ").trim();
+              return toks;
+            })
+            .filter((s) => s && s.length >= 3)
+            .slice(0, 6);
+        } catch (_e) {}
+        const needHint = modelTitles.length <= 1 && urlHint.length > 0;
+        const inputLines = needHint
+          ? modelTitles.concat(urlHint).slice(0, 8)
+          : modelTitles.slice(0, 6);
+        const input = inputLines.join("\n").slice(0, 1000);
 
-            try {
-              const knownNamer = namerEnginePromise;
-              const engine = await withEngineTimeout(
-                getNamerEngine(),
-                CONFIG.ENGINE_RUN_TIMEOUT_MS,
-                "namer-engine-ready"
-              );
-
-              let aiResult;
-              try {
-                aiResult = await enqueueNamerRun(() =>
-                  engine.run({
-                    args: [input],
-                    // 12 tokens allows 2-3 word specific names ("Underwater
-                    // Dolphin Kicks"); 0.5 temp is more input-faithful than 0.7.
-                    options: { max_new_tokens: 12, temperature: 0.5 },
-                  })
-                );
-              } catch (runErr) {
-                invalidateNamerEngine(knownNamer);
-                throw runErr;
+        const centroidFallback = () => {
+          try {
+            if (
+              Array.isArray(groupVectors) &&
+              groupVectors.length > 0 &&
+              Array.isArray(titles) &&
+              titles.length === groupVectors.length
+            ) {
+              const centroid = groupCentroid || averageEmbedding(groupVectors.filter((v) => Array.isArray(v) && v.length > 0));
+              let bestIdx = 0;
+              let bestScore = -Infinity;
+              for (let k = 0; k < groupVectors.length; k++) {
+                const v = groupVectors[k];
+                if (!Array.isArray(v) || v.length === 0) continue;
+                const s = cosineSimilarity(v, centroid);
+                if (s > bestScore) {
+                  bestScore = s;
+                  bestIdx = k;
+                }
               }
+              const pick = cleanTitleForNaming(titles[bestIdx] || "") || "";
+              const fb = baseNameForFallback(pick);
+              if (fb && fb.length >= 3) return fb;
+            }
+          } catch (_e) {}
+          // Last resort: first usable cleaned title, else "Group".
+          const fb = baseNameForFallback(modelTitles[0] || uniqueTitles[0] || cleaned[0] || "");
+          return fb || "Group";
+        };
 
-              const raw = aiResult?.[0]?.generated_text;
-              let name = String(raw || "")
-                .split("\n")
-                .map((l) => l.trim())
-                .find((l) => l);
+        const sharedName = sharedTitleWordsName(titles || []);
+        if (sharedName) {
+          console.log(`[TabSort] Group name from shared title words: "${sharedName}"`);
+          return sharedName;
+        }
 
-              console.log(
-                `[TabSort][AI] Topic model raw output for [${inputLines.slice(0, 3).join(" | ")}]:`,
-                JSON.stringify(raw ?? null)
+        // T5 (smart-tab-topic) понимает только английский и для группы с заголовками в основном
+        // не латиницей выдумывает имя; такой группе имя — слово из её же заголовков.
+        const letters = (titles || []).join(" ").match(/\p{L}/gu) || [];
+        const latinLetters = letters.filter((c) => /[A-Za-z]/.test(c)).length;
+        if (latinLetters * 2 < letters.length) {
+          const wordName = await closestTitleWordName(titles || [], groupCentroid);
+          console.log(`[TabSort] Non-Latin group named by closest title word: "${wordName}"`);
+          return wordName || centroidFallback();
+        }
+
+        // If we have no signal at all, skip inference.
+        if (inputLines.length === 0) return centroidFallback();
+
+        try {
+          const knownNamer = namerEnginePromise;
+          const engine = await withEngineTimeout(
+            getNamerEngine(),
+            CONFIG.ENGINE_RUN_TIMEOUT_MS,
+            "namer-engine-ready"
+          );
+
+          let aiResult;
+          try {
+            aiResult = await enqueueNamerRun(() =>
+              engine.run({
+                args: [input],
+                // 12 tokens allows 2-3 word specific names ("Underwater
+                // Dolphin Kicks"); 0.5 temp is more input-faithful than 0.7.
+                options: { max_new_tokens: 12, temperature: 0.5 },
+              })
+            );
+          } catch (runErr) {
+            invalidateNamerEngine(knownNamer);
+            throw runErr;
+          }
+
+          const raw = aiResult?.[0]?.generated_text;
+          let name = String(raw || "")
+            .split("\n")
+            .map((l) => l.trim())
+            .find((l) => l);
+
+          console.log(
+            `[TabSort][AI] Topic model raw output for [${inputLines.slice(0, 3).join(" | ")}]:`,
+            JSON.stringify(raw ?? null)
+          );
+
+          name = smartCasing(humanizeSpacing(name));
+          if (
+            !name ||
+            /^(group|groups|untitled|new tab|home|homepage|search|website)?$|none|adult content|unknown/i.test(
+              name
+            )
+          ) {
+            console.log(
+              `[TabSort][AI] Topic model gave unusable name (${JSON.stringify(name)}), using centroid fallback`
+            );
+            return centroidFallback();
+          }
+
+          name = fitGroupName(
+            name
+              .replace(/^['"`]+|['"`]+$/g, "")
+              .replace(/[.?!,:;]+$/, "")
+              .trim()
+          );
+          if (!name) return centroidFallback();
+
+          // Redundancy: "Photon Photo" — two words sharing a stem where
+          // only one occurs in the inputs. Fall back (yields the actual
+          // product name, e.g. "Photon Browser").
+          try {
+            const rw = name.split(/\s+/).filter((w) => w.length > 2);
+            if (rw.length === 2) {
+              const a = rw[0].toLowerCase();
+              const b = rw[1].toLowerCase();
+              let prefix = 0;
+              while (
+                prefix < Math.min(a.length, b.length) &&
+                a[prefix] === b[prefix]
+              )
+                prefix++;
+              if (prefix >= 4) {
+                const toks = inputLines
+                  .join("\n")
+                  .toLowerCase()
+                  .split(/[^a-z0-9]+/);
+                if (toks.includes(a) !== toks.includes(b)) {
+                  console.log(
+                    `[TabSort][AI] Name "${name}" redundant (shared stem, only one in inputs), using centroid fallback`
+                  );
+                  return centroidFallback();
+                }
+              }
+            }
+          } catch (_e) {}
+
+          // Lexical grounding: at least one content word in the name must
+          // occur in the inputs (exact or trailing-s plural). Rejects
+          // pure inventions ("Game" for Zelda titles with no "game"
+          // token, "Photo" for Photon titles) while keeping valid
+          // abstractions ("Sports News" where "sports" appears).
+          try {
+            const STOP = new Set(["the", "and", "for", "with", "from", "into", "your", "you", "are"]);
+            const norm = (w) => String(w || "").toLowerCase();
+            const nameWords = norm(name).split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
+            if (nameWords.length > 0) {
+              const inputTokenSet = new Set(
+                inputLines.join("\n").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2)
               );
-
-              name = smartCasing(humanizeSpacing(name));
-              if (
-                !name ||
-                /^(group|groups|untitled|new tab|home|homepage|search|website)?$|none|adult content|unknown/i.test(
-                  name
-                )
-              ) {
+              const grounded = (w) =>
+                inputTokenSet.has(w) ||
+                inputTokenSet.has(`${w}s`) ||
+                (w.endsWith("s") && inputTokenSet.has(w.slice(0, -1)));
+              const ungrounded = nameWords.filter((w) => !grounded(w));
+              if (ungrounded.length === nameWords.length) {
                 console.log(
-                  `[TabSort][AI] Topic model gave unusable name (${JSON.stringify(name)}), using centroid fallback`
+                  `[TabSort][AI] Name "${name}" ungrounded (none of ${nameWords.join(",")} in inputs), using centroid fallback`
                 );
                 return centroidFallback();
               }
-
-              name = fitGroupName(
-                name
-                  .replace(/^['"`]+|['"`]+$/g, "")
-                  .replace(/[.?!,:;]+$/, "")
-                  .trim()
-              );
-              if (!name) return centroidFallback();
-
-              // Redundancy: "Photon Photo" — two words sharing a stem where
-              // only one occurs in the inputs. Fall back (yields the actual
-              // product name, e.g. "Photon Browser").
-              try {
-                const rw = name.split(/\s+/).filter((w) => w.length > 2);
-                if (rw.length === 2) {
-                  const a = rw[0].toLowerCase();
-                  const b = rw[1].toLowerCase();
-                  let prefix = 0;
-                  while (
-                    prefix < Math.min(a.length, b.length) &&
-                    a[prefix] === b[prefix]
-                  )
-                    prefix++;
-                  if (prefix >= 4) {
-                    const toks = inputLines
-                      .join("\n")
-                      .toLowerCase()
-                      .split(/[^a-z0-9]+/);
-                    if (toks.includes(a) !== toks.includes(b)) {
-                      console.log(
-                        `[TabSort][AI] Name "${name}" redundant (shared stem, only one in inputs), using centroid fallback`
-                      );
-                      return centroidFallback();
-                    }
-                  }
-                }
-              } catch (_e) {}
-
-              // Lexical grounding: at least one content word in the name must
-              // occur in the inputs (exact or trailing-s plural). Rejects
-              // pure inventions ("Game" for Zelda titles with no "game"
-              // token, "Photo" for Photon titles) while keeping valid
-              // abstractions ("Sports News" where "sports" appears).
-              try {
-                const STOP = new Set(["the", "and", "for", "with", "from", "into", "your", "you", "are"]);
-                const norm = (w) => String(w || "").toLowerCase();
-                const nameWords = norm(name).split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !STOP.has(w));
-                if (nameWords.length > 0) {
-                  const inputTokenSet = new Set(
-                    inputLines.join("\n").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2)
-                  );
-                  const grounded = (w) =>
-                    inputTokenSet.has(w) ||
-                    inputTokenSet.has(`${w}s`) ||
-                    (w.endsWith("s") && inputTokenSet.has(w.slice(0, -1)));
-                  const ungrounded = nameWords.filter((w) => !grounded(w));
-                  if (ungrounded.length === nameWords.length) {
-                    console.log(
-                      `[TabSort][AI] Name "${name}" ungrounded (none of ${nameWords.join(",")} in inputs), using centroid fallback`
-                    );
-                    return centroidFallback();
-                  }
-                }
-              } catch (_e) {}
-
-              // Anti-truncation (issue #9: group named "aacomo" for an
-              // online-presence group about "giaaaacomo"): the small topic
-              // model sometimes emits a clipped substring of a real title
-              // token. A single-word name that matches NO input token exactly
-              // but sits inside a longer input token (or 1-2 edits away from
-              // one) is a clipping, not an abstraction — fall back to the
-              // centroid title text, which is always a real page title.
-              // Valid short forms ("AI", "PS4") are length<=3 and exempt.
-              try {
-                const STOP2 = new Set(["the", "and", "for", "with", "from", "into", "your", "you", "are"]);
-                const nw = String(name || "")
-                  .toLowerCase()
-                  .split(/[^a-z0-9]+/)
-                  .filter((w) => w.length > 2 && !STOP2.has(w));
-                if (nw.length === 1 && nw[0].length >= 4) {
-                  const word = nw[0];
-                  const inputToks = inputLines
-                    .join("\n")
-                    .toLowerCase()
-                    .split(/[^a-z0-9]+/)
-                    .filter((w) => w.length >= 4);
-                  const inputSet = new Set(inputToks);
-                  const exact =
-                    inputSet.has(word) ||
-                    inputSet.has(`${word}s`) ||
-                    (word.endsWith("s") && inputSet.has(word.slice(0, -1)));
-                  if (!exact) {
-                    let clipped = false;
-                    for (const tok of inputSet) {
-                      if (tok === word) continue;
-                      // Substring either way with a clear length gap, or a
-                      // near-miss edit on a longer token: "aacomo" in
-                      // "giaaaacomo", "autodek" vs "autodesk".
-                      if (
-                        (tok.length >= word.length + 2 &&
-                          (tok.includes(word) || word.includes(tok))) ||
-                        (tok.length >= word.length + 1 &&
-                          levenshteinDistance(word, tok) <= 2)
-                      ) {
-                        clipped = true;
-                        break;
-                      }
-                    }
-                    if (clipped) {
-                      console.log(
-                        `[TabSort][AI] Name "${name}" looks like a clipped input token, using centroid fallback`
-                      );
-                      return centroidFallback();
-                    }
-                  }
-                }
-              } catch (_e) {}
-
-              // Embedding check: name must sit near the group centroid.
-              // Bar raised 0.3 -> 0.35 (issue #9): truncated/hallucinated
-              // names ("aacomo", "Game" for Zelda titles) embed away from
-              // the centroid and must fall back to real title text.
-              try {
-                if (groupCentroid) {
-                  const [nameVec] = await getEmbeddingsForTitles([name], 1);
-                  if (nameVec) {
-                    const sim = cosineSimilarity(nameVec, groupCentroid);
-                    console.log(`[TabSort][AI] Name "${name}" vs centroid: ${sim.toFixed(3)}`);
-                    if (sim < 0.35) {
-                      console.log(
-                        `[TabSort][AI] Name "${name}" too far from group, using centroid fallback`
-                      );
-                      return centroidFallback();
-                    }
-                  }
-                }
-              } catch (_e) {}
-              return name;
-            } catch (e) {
-              console.error("[TabSort][AI] Error naming group:", e);
-              // Dead port / crashed inference process: drop the singleton
-              // and retry with backoff, mirroring embedTexts.
-              invalidateNamerEngine();
-              if (isDeadPortError(e) && _retried < 2) {
-                console.log(
-                  `[TabSort][AI] Retrying group naming with a fresh engine (attempt ${_retried + 2}/3)...`
-                );
-                await sleepMs(800 * (_retried + 1));
-                try {
-                  return await nameGroupWithSmartTabTopic(
-                    titles,
-                    urlTexts,
-                    groupVectors,
-                    _retried + 1
-                  );
-                } catch (retryErr) {
-                  console.error("[TabSort][AI] Naming retry failed:", retryErr);
-                }
-              }
-              return centroidFallback();
             }
-          }
+          } catch (_e) {}
 
-          // Process each new group
-          for (let groupIdx = 0; groupIdx < groups.length; groupIdx++) {
-            const group = groups[groupIdx];
-            const groupTabs = group.map(
-              (idx) => ungroupedTabs[validIndices[idx]]
-            );
-            const groupTitles = groupTabs.map((tab) => getTabTitle(tab));
-            const groupUrlTexts = groupTabs.map((tab) =>
-              urlToEmbeddingText(getTabUrlSpec(tab), getTabTitle(tab))
-            );
-
-            // Check if this new group would be similar to an existing group
-            let shouldCreateNewGroup = true;
-            let targetExistingGroup = null;
-
-            if (groupTabs.length >= 2) {
-              const groupEmbeddings = group.map((idx) => validEmbeddings[idx]);
-              const avgEmbedding = averageEmbedding(groupEmbeddings);
-
-              // Check similarity to existing groups one more time with the averaged embedding
-              for (const [groupName, groupInfo] of existingWorkspaceGroups) {
-                const existingEmbedding = existingGroupEmbeddings.get(groupName);
-                if (existingEmbedding) {
-                  let similarity = cosineSimilarity(avgEmbedding, existingEmbedding) + CONFIG.EXISTING_GROUP_BOOST;
-                  // Same-site affinity, mirrored from the per-tab pass.
-                  try {
-                    const newHosts = groupTabs
-                      .map((t) => getTabHost(getTabUrlSpec(t)))
-                      .filter(Boolean);
-                    const oldHosts = groupInfo.tabHosts || [];
-                    if (newHosts.some((h) => oldHosts.includes(h))) {
-                      similarity += CONFIG.SAME_HOST_BOOST;
-                    }
-                  } catch (_e) {}
-                  if (similarity > CONFIG.GROUP_SIMILARITY_THRESHOLD * 0.9) { // Slightly lower threshold for group-to-group matching
-                    shouldCreateNewGroup = false;
-                    targetExistingGroup = groupName;
-                    console.log(`[TabSort] Merging new group into existing group "${groupName}" (similarity: ${similarity.toFixed(3)})`);
+          // Anti-truncation (issue #9: group named "aacomo" for an
+          // online-presence group about "giaaaacomo"): the small topic
+          // model sometimes emits a clipped substring of a real title
+          // token. A single-word name that matches NO input token exactly
+          // but sits inside a longer input token (or 1-2 edits away from
+          // one) is a clipping, not an abstraction — fall back to the
+          // centroid title text, which is always a real page title.
+          // Valid short forms ("AI", "PS4") are length<=3 and exempt.
+          try {
+            const STOP2 = new Set(["the", "and", "for", "with", "from", "into", "your", "you", "are"]);
+            const nw = String(name || "")
+              .toLowerCase()
+              .split(/[^a-z0-9]+/)
+              .filter((w) => w.length > 2 && !STOP2.has(w));
+            if (nw.length === 1 && nw[0].length >= 4) {
+              const word = nw[0];
+              const inputToks = inputLines
+                .join("\n")
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter((w) => w.length >= 4);
+              const inputSet = new Set(inputToks);
+              const exact =
+                inputSet.has(word) ||
+                inputSet.has(`${word}s`) ||
+                (word.endsWith("s") && inputSet.has(word.slice(0, -1)));
+              if (!exact) {
+                let clipped = false;
+                for (const tok of inputSet) {
+                  if (tok === word) continue;
+                  // Substring either way with a clear length gap, or a
+                  // near-miss edit on a longer token: "aacomo" in
+                  // "giaaaacomo", "autodek" vs "autodesk".
+                  if (
+                    (tok.length >= word.length + 2 &&
+                      (tok.includes(word) || word.includes(tok))) ||
+                    (tok.length >= word.length + 1 &&
+                      levenshteinDistance(word, tok) <= 2)
+                  ) {
+                    clipped = true;
                     break;
                   }
                 }
+                if (clipped) {
+                  console.log(
+                    `[TabSort][AI] Name "${name}" looks like a clipped input token, using centroid fallback`
+                  );
+                  return centroidFallback();
+                }
               }
             }
+          } catch (_e) {}
 
-            if (!shouldCreateNewGroup && targetExistingGroup) {
-              // Add all tabs to the existing group
-              groupTabs.forEach((tab) => {
-                result.push({ tab, topic: targetExistingGroup });
-              });
-            } else {
-              // Create new group — URL vectors passed for centroid fallback.
-              const groupVectors = group.map((idx) => validEmbeddings[idx]);
-              const groupName = await nameGroupWithSmartTabTopic(
-                groupTitles,
-                groupUrlTexts,
-                groupVectors
+          // Embedding check: name must sit near the group centroid.
+          // Bar raised 0.3 -> 0.35 (issue #9): truncated/hallucinated
+          // names ("aacomo", "Game" for Zelda titles) embed away from
+          // the centroid and must fall back to real title text.
+          try {
+            if (groupCentroid) {
+              const [nameVec] = await getEmbeddingsForTitles([name], 1);
+              if (nameVec) {
+                const sim = cosineSimilarity(nameVec, groupCentroid);
+                console.log(`[TabSort][AI] Name "${name}" vs centroid: ${sim.toFixed(3)}`);
+                if (sim < 0.35) {
+                  console.log(
+                    `[TabSort][AI] Name "${name}" too far from group, using centroid fallback`
+                  );
+                  return centroidFallback();
+                }
+              }
+            }
+          } catch (_e) {}
+          return name;
+        } catch (e) {
+          console.error("[TabSort][AI] Error naming group:", e);
+          // Dead port / crashed inference process: drop the singleton
+          // and retry with backoff, mirroring embedTexts.
+          invalidateNamerEngine();
+          if (isDeadPortError(e) && _retried < 2) {
+            console.log(
+              `[TabSort][AI] Retrying group naming with a fresh engine (attempt ${_retried + 2}/3)...`
+            );
+            await sleepMs(800 * (_retried + 1));
+            try {
+              return await nameGroupWithSmartTabTopic(
+                titles,
+                urlTexts,
+                groupVectors,
+                _retried + 1
               );
-
-              // Add to result
-              groupTabs.forEach((tab) => {
-                result.push({ tab, topic: groupName });
-              });
-
-              console.log(`[TabSort] Created new group "${groupName}" with ${groupTabs.length} tabs`);
+            } catch (retryErr) {
+              console.error("[TabSort][AI] Naming retry failed:", retryErr);
             }
           }
+          return centroidFallback();
         }
+      }
+
+      for (const group of newGroups) {
+        const groupTitles = group.tabs.map((tab) => getTabTitle(tab));
+        const groupUrlTexts = group.tabs.map((tab) =>
+          urlToEmbeddingText(getTabUrlSpec(tab), getTabTitle(tab))
+        );
+        const groupName = await nameGroupWithSmartTabTopic(groupTitles, groupUrlTexts, group.vectors);
+        group.tabs.forEach((tab) => result.push({ tab, topic: groupName }));
+        console.log(`[TabSort] Created new group "${groupName}" with ${group.tabs.length} tabs`);
       }
     }
 
